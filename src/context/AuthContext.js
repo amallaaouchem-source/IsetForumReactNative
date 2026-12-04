@@ -1,17 +1,15 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import * as SecureStore from 'expo-secure-store';
-import { TOKEN_KEY, setUnauthorizedHandler } from '../api/api';
+import {
+  clearSession, endSession, loadSession, refreshSession, saveSession, setUnauthorizedHandler,
+} from '../api/api';
 import { loginRequest, logoutRequest } from '../api/authService';
 
-const USER_KEY = 'iset_forum_user';
-
 const AuthContext = createContext(null);
-
 
 const isJwtExpired = (token) => {
   try {
     const parts = token.split('.');
-    if (parts.length !== 3) return true;
+    if (parts.length !== 3 || parts.some((part) => !/^[A-Za-z0-9_-]+$/.test(part))) return true;
 
     const base64Url = parts[1];
     const base64 = base64Url.replace(/-/g, '+').replace(/_/g, '/');
@@ -38,7 +36,7 @@ const isJwtExpired = (token) => {
     }
 
     const payload = JSON.parse(output);
-    if (!payload.exp) return false;
+    if (!Number.isFinite(payload.exp)) return true;
     return Date.now() >= payload.exp * 1000;
   } catch {
     return true;
@@ -49,54 +47,26 @@ export const AuthProvider = ({ children }) => {
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  const clearSession = useCallback(async () => {
-    try {
-      await SecureStore.deleteItemAsync(TOKEN_KEY);
-      await SecureStore.deleteItemAsync(USER_KEY);
-    } catch {
-      // Ignorer les erreurs de suppression si les clés n'existent pas
-    }
-    setUser(null);
-  }, []);
-
-  // Déconnexion côté serveur (révocation du JWT) puis nettoyage local sécurisé
   const logout = useCallback(async () => {
     try {
-      await logoutRequest();
+      const refreshToken = await endSession();
+      if (refreshToken) await logoutRequest(refreshToken);
     } catch {
-      // Même si le serveur est injoignable ou le token déjà expiré, on nettoie la session locale
-    } finally {
-      await clearSession();
+      // La session locale est déjà fermée si le serveur est injoignable.
     }
-  }, [clearSession]);
+  }, []);
 
-  // Enregistre le gestionnaire 401 dans Axios pour déconnecter si le token expire côté serveur
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      clearSession();
-    });
+    setUnauthorizedHandler(() => setUser(null));
     return () => setUnauthorizedHandler(null);
-  }, [clearSession]);
+  }, []);
 
-  // Restauration de la session au démarrage depuis SecureStore
-  
   useEffect(() => {
     const restoreSession = async () => {
       try {
-        const storedToken = await SecureStore.getItemAsync(TOKEN_KEY);
-        const storedUser = await SecureStore.getItemAsync(USER_KEY);
-
-        if (!storedToken || !storedUser || isJwtExpired(storedToken)) {
-          await clearSession();
-          return;
-        }
-
-        const parsedUser = JSON.parse(storedUser);
-        if (parsedUser && parsedUser.id && parsedUser.email) {
-          setUser(parsedUser);
-        } else {
-          await clearSession();
-        }
+        const { token, user: storedUser } = await loadSession();
+        if (isJwtExpired(token)) await refreshSession();
+        setUser(storedUser);
       } catch {
         await clearSession();
       } finally {
@@ -105,26 +75,17 @@ export const AuthProvider = ({ children }) => {
     };
 
     restoreSession();
-  }, [clearSession]);
+  }, []);
 
   const login = useCallback(async (email, password) => {
     const data = await loginRequest(email, password);
-
-    if (!data?.token) {
-      throw new Error('Réponse invalide du serveur : jeton manquant.');
+    const { id, fullName, email: userEmail, role } = data?.user ?? data ?? {};
+    if (!id || !userEmail) {
+      throw new Error('Réponse invalide du serveur.');
     }
 
-    const userData = {
-      id: data.id,
-      fullName: data.fullName,
-      email: data.email,
-      role: data.role,
-    };
-
-    // Stockage sécurisé du JWT et des informations publiques de session (jamais le mot de passe)
-    await SecureStore.setItemAsync(TOKEN_KEY, data.token);
-    await SecureStore.setItemAsync(USER_KEY, JSON.stringify(userData));
-
+    const userData = { id, fullName, email: userEmail, role };
+    await saveSession(data, userData);
     setUser(userData);
     return userData;
   }, []);

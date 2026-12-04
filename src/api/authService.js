@@ -44,8 +44,8 @@ export const resendVerificationRequest = async (email) => {
 };
 
  
-export const logoutRequest = async () => {
-  await api.post('/api/auth/logout');
+export const logoutRequest = async (refreshToken) => {
+  await api.post('/api/auth/logout', { refreshToken });
 };
 
 /**
